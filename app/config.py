@@ -1,24 +1,18 @@
 import os
-from pydantic_settings import BaseSettings
+from dataclasses import dataclass
 
-class Settings(BaseSettings):
-    # 基础配置
-    PROJECT_NAME: str = "ChatBuff"
-    VERSION: str = "0.1.0"
-    
-    # LLM 配置 (对应 .env 文件)
-    LLM_PROVIDER: str = "deepseek"
-    OPENAI_API_KEY: str
-    OPENAI_BASE_URL: str = "https://api.deepseek.com/v1"
-    LLM_MODEL_NAME: str = "deepseek-chat"
 
-    # 数据库配置 (后续使用)
-    # CHROMA_DB_PATH: str = "./chroma_db"
+@dataclass(slots=True)
+class Settings:
+    PROJECT_NAME: str = os.getenv("PROJECT_NAME", "ChatBuff Local")
+    VERSION: str = os.getenv("VERSION", "0.2.0")
+    LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "ollama")
+    OPENAI_API_KEY: str | None = os.getenv("OPENAI_API_KEY")
+    OPENAI_BASE_URL: str = os.getenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+    LLM_MODEL_NAME: str = os.getenv("LLM_MODEL_NAME", "qwen2.5:3b")
+    DATA_DIR: str = os.getenv("DATA_DIR", "./data")
+    ANALYSIS_INTERVAL_SECONDS: int = int(os.getenv("ANALYSIS_INTERVAL_SECONDS", "10"))
+    ANALYSIS_WINDOW_SECONDS: int = int(os.getenv("ANALYSIS_WINDOW_SECONDS", "300"))
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
-        extra = "ignore"  # 忽略 .env 中多余的字段
 
-# 单例模式实例化
 settings = Settings()

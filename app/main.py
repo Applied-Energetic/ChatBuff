@@ -1,78 +1,148 @@
+from pathlib import Path
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+
 from app.config import settings
-from app.models.schemas import SuggestionRequest, SuggestionResponse, Quote
-from app.core.rag import rag_service
-from app.core.llm import llm_service
+from app.core.database import LocalDatabase
+from app.models.api import (
+    AddTranscriptChunkRequest,
+    CreateSessionRequest,
+    FavoriteCreateRequest,
+    FavoritesResponse,
+    ManualQuoteImportItem,
+    QuotesResponse,
+    SessionDetailResponse,
+)
+from app.services.favorite_service import FavoriteService
+from app.services.import_service import ImportService
+from app.services.memory_service import MemoryService
+from app.services.recommendation_service import RecommendationService
+from app.services.session_service import SessionService
+from app.services.transcript_service import TranscriptService
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.VERSION,
-    description="ChatBuff API - 你的实时社交副驾驶"
+    description="Local-first conversation analysis and quote recommendation API.",
 )
 
-# 添加 CORS 中间件（允许前端调用）
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 生产环境需要改为具体域名
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+database = LocalDatabase(Path(settings.DATA_DIR))
+session_service = SessionService(database)
+transcript_service = TranscriptService(database)
+memory_service = MemoryService(database)
+recommendation_service = RecommendationService(database, memory_service)
+favorite_service = FavoriteService(database)
+import_service = ImportService(database)
+import_service.ensure_seed_quotes(Path("app/db/seeds/quotes.json"))
+
+
 @app.get("/")
 async def root():
     return {
-        "message": "Welcome to ChatBuff API",
+        "name": settings.PROJECT_NAME,
+        "version": settings.VERSION,
         "provider": settings.LLM_PROVIDER,
-        "model": settings.LLM_MODEL_NAME,
         "status": "running",
-        "quotes_count": rag_service.get_count()
     }
+
 
 @app.get("/health")
 async def health_check():
     return {"status": "ok"}
 
-@app.post("/api/suggestion", response_model=SuggestionResponse)
-async def get_suggestion(request: SuggestionRequest):
-    """
-    获取回复建议
-    
-    根据用户输入的文本，检索相关金句并生成回复建议
-    """
-    try:
-        # Step 1: RAG 检索相关金句
-        related_quotes = rag_service.search(request.text, top_k=3)
-        
-        if not related_quotes:
-            raise HTTPException(
-                status_code=500, 
-                detail="向量库为空，请先运行 scripts/init_db.py 初始化数据"
-            )
-        
-        # Step 2: LLM 生成建议
-        suggestions = llm_service.generate_suggestion(request.text, related_quotes)
-        
-        # Step 3: 返回结果
-        return SuggestionResponse(
-            original_text=request.text,
-            suggestions=suggestions,
-            related_quotes=[Quote(**q) for q in related_quotes]
-        )
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/quotes")
-async def get_all_quotes():
-    """获取向量库统计信息"""
-    count = rag_service.get_count()
+@app.get("/api/bootstrap")
+async def bootstrap():
+    sessions = session_service.list_sessions()
+    latest_session = sessions[-1] if sessions else None
     return {
-        "total_quotes": count,
-        "collection_name": rag_service.collection_name
+        "sessions": sessions,
+        "latest_session": latest_session,
+        "quotes_count": len(import_service.list_quotes()),
+        "favorites_count": len(favorite_service.list_favorites()),
     }
+
+
+@app.post("/api/sessions")
+async def create_session(request: CreateSessionRequest):
+    return session_service.create_session(request.title)
+
+
+@app.get("/api/sessions/{session_id}", response_model=SessionDetailResponse)
+async def get_session_detail(session_id: str):
+    try:
+        session = session_service.get_session(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    return SessionDetailResponse(
+        session=session,
+        recent_chunks=transcript_service.get_recent_chunks(session_id),
+        latest_snapshot=recommendation_service.latest_snapshot(session_id),
+        memory_documents=memory_service.list_memory_documents(session_id),
+    )
+
+
+@app.post("/api/sessions/{session_id}/chunks")
+async def add_transcript_chunk(session_id: str, request: AddTranscriptChunkRequest):
+    try:
+        session_service.get_session(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    chunk = transcript_service.add_chunk(
+        session_id=session_id,
+        text=request.text,
+        start_time=request.start_time,
+        end_time=request.end_time,
+        confidence=request.confidence,
+        speaker=request.speaker,
+    )
+    return {"chunk": chunk}
+
+
+@app.post("/api/sessions/{session_id}/analyze")
+async def analyze_session(session_id: str):
+    try:
+        session_service.get_session(session_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Session not found") from exc
+    return recommendation_service.generate_snapshot(session_id)
+
+
+@app.get("/api/quotes", response_model=QuotesResponse)
+async def list_quotes():
+    return QuotesResponse(items=import_service.list_quotes())
+
+
+@app.post("/api/quotes/import", response_model=QuotesResponse)
+async def import_quotes(items: list[ManualQuoteImportItem]):
+    created = import_service.import_quotes([item.model_dump() for item in items])
+    return QuotesResponse(items=created)
+
+
+@app.get("/api/favorites", response_model=FavoritesResponse)
+async def list_favorites():
+    return FavoritesResponse(items=favorite_service.list_favorites())
+
+
+@app.post("/api/favorites")
+async def add_favorite(request: FavoriteCreateRequest):
+    return favorite_service.add_favorite(
+        quote_id=request.quote_id,
+        session_id=request.session_id,
+        note=request.note,
+    )
+
 
 if __name__ == "__main__":
     import uvicorn
+
     uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)

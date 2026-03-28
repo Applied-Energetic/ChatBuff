@@ -1,5 +1,5 @@
-import Dashboard from './Dashboard'
+import AppShell from './components/layout/AppShell'
 
 export default function App() {
-  return <Dashboard />
+  return <AppShell />
 }
